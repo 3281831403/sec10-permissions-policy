@@ -39,7 +39,7 @@ def policy_caps(profile=DEFAULT_PROFILE):
     """Return the caps that a document inspected under this profile obeys."""
     if profile not in PROFILES:
         raise ValueError(ERROR)
-    entry = PROFILES[DEFAULT_PROFILE]
+    entry = PROFILES[profile]
     return {
         "profile": profile,
         "max_headers": entry["max_headers"],
@@ -108,7 +108,12 @@ def canonical_origin(value):
     raw = str(value).strip()
     if not 1 <= len(raw) <= 128:
         raise ValueError(ERROR)
-    parts = urlsplit(raw)
+    try:
+        parts = urlsplit(raw)
+    except ValueError as exc:
+        raise ValueError(ERROR) from exc
+    if parts.scheme not in SCHEMES:
+        raise ValueError(ERROR)
     if parts.username or parts.password:
         raise ValueError(ERROR)
     if parts.query or parts.fragment or parts.path not in ("", "/"):
@@ -118,11 +123,14 @@ def canonical_origin(value):
         raise ValueError(ERROR)
     if host.startswith(".") or host.endswith(".") or ".." in host:
         raise ValueError(ERROR)
-    port = parts.port
-    if parts.port is not None and not 1 <= parts.port <= 65535:
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(ERROR) from exc
+    if port is not None and not 1 <= port <= 65535:
         raise ValueError(ERROR)
     default = 80 if parts.scheme == "http" else 443
-    suffix = ":" + str(port) if port else ""
+    suffix = "" if port is None or port == default else ":" + str(port)
     return parts.scheme + "://" + host + suffix
 
 
@@ -163,43 +171,59 @@ def parse_header(text):
 
 
 def canonical_policy(record):
-    """Fold each header, then intersect the headers feature by feature."""
+    """Fold each header, then intersect the headers feature by feature.
+
+    Within one header the first item for a feature wins and later items are
+    dropped.  Across headers every shared feature is intersected: the star
+    intersects a concrete list to that list, and an empty allowlist intersects
+    anything to nothing.
+    """
     tables = []
     for text in record["headers"]:
         table = {}
         for item in parse_header(text):
             name = item["feature"]
-            entry = {"all": not item["allowlist"], "self": False, "origins": []}
+            if name in table:
+                continue
+            entry = {"all": False, "self": False, "origins": []}
+            origins = set()
             for token in item["allowlist"]:
                 if token == "*":
-                    entry["origins"].append("*")
+                    entry["all"] = True
                 elif token in ("self", "src"):
-                    entry["origins"].append("self")
+                    entry["self"] = True
                 else:
-                    entry["origins"].append(canonical_origin(token))
+                    origins.add(canonical_origin(token))
             if entry["all"]:
-                entry["origins"] = []
                 entry["self"] = False
-            entry["origins"] = sorted(set(entry["origins"]))
+                origins = set()
+            entry["origins"] = sorted(origins)
             table[name] = entry
         tables.append(table)
     names = sorted({name for table in tables for name in table})
     features = {}
     for name in names:
-        entries = [table[name] for table in tables if name in table]
-        if any(entry["all"] for entry in entries):
-            features[name] = {"all": True, "self": False, "origins": []}
-            continue
-        allowed_self = any(entry["self"] or entry["all"] for entry in entries)
-        origins = None
-        for entry in entries:
-            current = set(entry["origins"])
-            origins = current if origins is None else origins | current
-        features[name] = {
-            "all": False,
-            "self": allowed_self,
-            "origins": sorted(origins or []),
-        }
+        merged = None
+        for table in tables:
+            entry = table.get(name)
+            if entry is None:
+                continue
+            if merged is None:
+                merged = {"all": entry["all"], "self": entry["self"],
+                          "origins": list(entry["origins"])}
+                continue
+            if entry["all"]:
+                continue
+            if merged["all"]:
+                merged = {"all": False, "self": entry["self"],
+                          "origins": list(entry["origins"])}
+                continue
+            merged = {
+                "all": False,
+                "self": merged["self"] and entry["self"],
+                "origins": sorted(set(merged["origins"]) & set(entry["origins"])),
+            }
+        features[name] = merged
     return {"features": features}
 
 
@@ -231,11 +255,12 @@ def policy_digest(policy):
         {
             "features": [
                 {
+                    "feature": name,
                     "all": entry["all"],
                     "self": entry["self"],
                     "origins": entry["origins"],
                 }
-                for entry in policy["features"].values()
+                for name, entry in sorted(policy["features"].items())
             ]
         },
         sort_keys=True,
@@ -280,16 +305,16 @@ def inspect_policy(document, profile=DEFAULT_PROFILE):
         return result
     result["stage"] = "policy"
     attempted.append("policy")
-    if len(bundle["headers"]) > 4:
+    if len(bundle["headers"]) > caps["max_headers"]:
         result.update(reason="too_many_headers", stages=list(attempted))
         return result
     for text in bundle["headers"]:
         items = parse_header(text)
-        if len(items) > 8:
+        if len(items) > caps["max_items"]:
             result.update(reason="too_many_items", stages=list(attempted))
             return result
         for item in items:
-            if len(item["allowlist"]) > 16:
+            if len(item["allowlist"]) > caps["max_allowlist"]:
                 result.update(reason="oversized_allowlist", stages=list(attempted))
                 return result
             if "*" in item["allowlist"] and not caps["allow_wildcard"]:
@@ -297,7 +322,11 @@ def inspect_policy(document, profile=DEFAULT_PROFILE):
                 return result
     result["stage"] = "decide"
     attempted.append("decide")
-    decision = decide(policy, bundle["request"], profile)
+    try:
+        decision = decide(policy, bundle["request"], profile)
+    except ValueError:
+        result.update(reason="noncanonical_request", stages=list(attempted))
+        return result
     if not decision["allowed"]:
         result.update(reason="blocked", stages=list(attempted))
         return result
